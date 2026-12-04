@@ -17,6 +17,7 @@ import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 from flask import Flask, Response, jsonify, render_template_string, request, stream_with_context
 from openai import AzureOpenAI
+from sandbox import run_python_sandbox
 
 # ── Config ────────────────────────────────────────────────────────────────
 AZURE_ENDPOINT = "https://aferdou-8072-resource.services.ai.azure.com/"
@@ -137,19 +138,7 @@ def delete_file(filename: str) -> dict:
     return {"deleted": str(rel), "type": "file"}
 
 def run_python(filename: str) -> dict:
-    t, rel = _resolve(filename)
-    if t is None: return {"error": "Path escapes workspace."}
-    if not t.exists(): return {"error": "File not found."}
-    try:
-        r = subprocess.run(
-            [sys.executable, "-I", str(t)],
-            cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, timeout=15,
-        )
-        return {"returncode": r.returncode, "stdout": r.stdout[:4000], "stderr": r.stderr[:2000]}
-    except subprocess.TimeoutExpired:
-        return {"error": "Timed out (15s)."}
-    except Exception as e:
-        return {"error": str(e)}
+    return run_python_sandbox(filename)
 
 DISPATCH = {
     "write_file": write_file, "read_file": read_file,
