@@ -87,12 +87,9 @@ def list_files(directory: str = ".") -> dict:
     if t is None: return {"error": "Path escapes workspace."}
     if not t.exists(): return {"directory": str(directory), "entries": []}
     entries = []
-    for e in sorted(t.rglob("*"), key=lambda p: str(p).lower())[:300]:
-        try:
-            entries.append({"path": str(e.relative_to(WORKSPACE_ROOT)),
-                            "type": "dir" if e.is_dir() else "file"})
-        except ValueError:
-            pass
+    for e in sorted(t.iterdir(), key=lambda p: p.name.lower()):
+        entries.append({"name": e.name,
+                        "type": "dir" if e.is_dir() else "file"})
     return {"directory": str(rel) if rel else ".", "entries": entries}
 
 def search_files(pattern: str, directory: str = ".") -> dict:
@@ -166,7 +163,7 @@ def grep_code(pattern: str, directory: str = ".") -> dict:
                     return {"pattern": pattern, "matches": matches, "truncated": True}
     return {"pattern": pattern, "matches": matches, "match_count": len(matches)}
 
-def extract_references(filename: str) -> dict:
+def list_dependencies(filename: str) -> dict:
     import ast as _ast
     t, rel = _resolve(filename)
     if t is None: return {"error": "Path escapes workspace."}
@@ -176,24 +173,19 @@ def extract_references(filename: str) -> dict:
         tree = _ast.parse(t.read_text(encoding="utf-8"))
     except SyntaxError as e:
         return {"error": f"Syntax error: {e}"}
-    imports, functions, classes, calls = [], [], [], set()
+    imports, calls = [], set()
     for node in _ast.walk(tree):
         if isinstance(node, _ast.Import):
             imports += [a.name for a in node.names]
         elif isinstance(node, _ast.ImportFrom):
             mod = node.module or ""
             imports += [f"{mod}.{a.name}" for a in node.names]
-        elif isinstance(node, _ast.FunctionDef):
-            functions.append(node.name)
-        elif isinstance(node, _ast.ClassDef):
-            classes.append(node.name)
         elif isinstance(node, _ast.Call):
             if isinstance(node.func, _ast.Name):
                 calls.add(node.func.id)
             elif isinstance(node.func, _ast.Attribute):
                 calls.add(node.func.attr)
     return {"file": str(rel), "imports": sorted(set(imports)),
-            "functions": functions, "classes": classes,
             "calls": sorted(calls)[:50]}
 
 def index_directory(directory: str = ".") -> dict:
@@ -341,7 +333,7 @@ DISPATCH = {
     "replace_in_file": replace_in_file, "get_file_metadata": get_file_metadata,
     "create_directory": create_directory, "delete_file": delete_file,
     "run_python": run_python, "grep_code": grep_code,
-    "extract_references": extract_references, "index_directory": index_directory,
+    "list_dependencies": list_dependencies, "index_directory": index_directory,
     "find_definition": find_definition, "find_references": find_references,
     "check_syntax": check_syntax, "summarize_file": summarize_file,
     "compare_files": compare_files, "run_tests": run_tests,
@@ -359,7 +351,7 @@ TOOLS = [
                    "required":["filename"],
                    "properties":{"filename":{"type":"string"}}}},
     {"type":"function","name":"list_files","strict":True,
-     "description":"List all files and directories recursively in the workspace.",
+     "description":"List the immediate contents (one level) of a folder. For a recursive project overview, use index_directory.",
      "parameters":{"type":"object","additionalProperties":False,
                    "required":["directory"],
                    "properties":{"directory":{"type":"string"}}}},
@@ -400,8 +392,8 @@ TOOLS = [
      "parameters":{"type":"object","additionalProperties":False,
                    "required":["pattern","directory"],
                    "properties":{"pattern":{"type":"string"},"directory":{"type":"string"}}}},
-    {"type":"function","name":"extract_references","strict":True,
-     "description":"Parse a Python file's structure: imports, function names, class names, and function calls.",
+    {"type":"function","name":"list_dependencies","strict":True,
+     "description":"List what a Python file depends on: its imports and the external functions/methods it calls.",
      "parameters":{"type":"object","additionalProperties":False,
                    "required":["filename"],
                    "properties":{"filename":{"type":"string"}}}},
@@ -645,7 +637,7 @@ textarea{resize:none;min-height:88px;line-height:1.5}
           <span class="tchip">delete_file</span>
           <span class="tchip">run_python</span>
           <span class="tchip">grep_code</span>
-          <span class="tchip">extract_references</span>
+          <span class="tchip">list_dependencies</span>
           <span class="tchip">index_directory</span>
           <span class="tchip">find_definition</span>
           <span class="tchip">find_references</span>
