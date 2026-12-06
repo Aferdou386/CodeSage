@@ -17,7 +17,7 @@ import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 from flask import Flask, Response, jsonify, render_template_string, request, stream_with_context
 from openai import AzureOpenAI
-from sandbox import run_python_sandbox
+from sandbox import run_python_sandbox, run_tests_sandbox
 
 # ── Config ────────────────────────────────────────────────────────────────
 AZURE_ENDPOINT = "https://aferdou-8072-resource.services.ai.azure.com/"
@@ -223,6 +223,118 @@ def index_directory(directory: str = ".") -> dict:
             "file_count": sum(1 for e in entries if e["type"] == "file"),
             "entries": entries}
 
+def find_definition(symbol: str, directory: str = ".") -> dict:
+    import ast as _ast
+    t, rel = _resolve(directory)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.exists(): return {"error": "Not found."}
+    files = [t] if t.is_file() else sorted(t.rglob("*.py"))
+    results = []
+    for f in files:
+        if not f.is_file() or "__pycache__" in f.parts:
+            continue
+        try:
+            tree = _ast.parse(f.read_text(encoding="utf-8"))
+        except (SyntaxError, OSError, UnicodeDecodeError):
+            continue
+        rp = str(f.relative_to(WORKSPACE_ROOT))
+        for node in _ast.walk(tree):
+            kind = None
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and node.name == symbol:
+                kind = "function"
+            elif isinstance(node, _ast.ClassDef) and node.name == symbol:
+                kind = "class"
+            elif isinstance(node, _ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, _ast.Name) and tgt.id == symbol:
+                        kind = "variable"
+            if kind:
+                results.append({"file": rp, "line": node.lineno, "kind": kind})
+    return {"symbol": symbol, "definitions": results, "found": len(results)}
+
+def find_references(symbol: str, directory: str = ".") -> dict:
+    import re as _re
+    t, rel = _resolve(directory)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.exists(): return {"error": "Not found."}
+    rx = _re.compile(r"\b" + _re.escape(symbol) + r"\b")
+    files = [t] if t.is_file() else sorted(t.rglob("*"))
+    refs = []
+    for f in files:
+        if not f.is_file() or "__pycache__" in f.parts:
+            continue
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if rx.search(line):
+                refs.append({"file": str(f.relative_to(WORKSPACE_ROOT)),
+                             "line": i, "text": line.strip()[:200]})
+                if len(refs) >= 200:
+                    return {"symbol": symbol, "references": refs, "truncated": True}
+    return {"symbol": symbol, "references": refs, "reference_count": len(refs)}
+
+def check_syntax(filename: str) -> dict:
+    import ast as _ast
+    t, rel = _resolve(filename)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.is_file(): return {"error": "Not found."}
+    if t.suffix != ".py": return {"error": "Only Python files are supported."}
+    try:
+        _ast.parse(t.read_text(encoding="utf-8"))
+    except SyntaxError as e:
+        return {"file": str(rel), "valid": False,
+                "error": e.msg, "line": e.lineno, "offset": e.offset}
+    return {"file": str(rel), "valid": True}
+
+def summarize_file(filename: str) -> dict:
+    import ast as _ast
+    t, rel = _resolve(filename)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.is_file(): return {"error": "Not found."}
+    text = t.read_text(encoding="utf-8", errors="replace")
+    if t.suffix != ".py":
+        head = "\n".join(text.splitlines()[:20])
+        return {"file": str(rel), "type": "text",
+                "lines": len(text.splitlines()), "preview": head[:1000]}
+    try:
+        tree = _ast.parse(text)
+    except SyntaxError as e:
+        return {"file": str(rel), "error": f"Syntax error: {e.msg}", "line": e.lineno}
+    classes, functions = [], []
+    for node in tree.body:
+        if isinstance(node, _ast.ClassDef):
+            methods = [n.name for n in node.body
+                       if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))]
+            classes.append({"name": node.name, "methods": methods,
+                            "doc": (_ast.get_docstring(node) or "").split("\n")[0][:120]})
+        elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            args = [a.arg for a in node.args.args]
+            functions.append({"name": node.name, "args": args,
+                              "doc": (_ast.get_docstring(node) or "").split("\n")[0][:120]})
+    return {"file": str(rel), "type": "python",
+            "module_doc": (_ast.get_docstring(tree) or "").split("\n")[0][:120],
+            "classes": classes, "functions": functions}
+
+def compare_files(file_a: str, file_b: str) -> dict:
+    import difflib as _difflib
+    ta, ra = _resolve(file_a)
+    tb, rb = _resolve(file_b)
+    if ta is None or tb is None: return {"error": "Path escapes workspace."}
+    if not ta.is_file(): return {"error": f"Not found: {file_a}"}
+    if not tb.is_file(): return {"error": f"Not found: {file_b}"}
+    la = ta.read_text(encoding="utf-8", errors="replace").splitlines()
+    lb = tb.read_text(encoding="utf-8", errors="replace").splitlines()
+    if la == lb:
+        return {"file_a": str(ra), "file_b": str(rb), "identical": True}
+    diff = list(_difflib.unified_diff(la, lb, fromfile=str(ra), tofile=str(rb), lineterm=""))
+    return {"file_a": str(ra), "file_b": str(rb), "identical": False,
+            "diff": "\n".join(diff[:300])}
+
+def run_tests(directory: str = ".") -> dict:
+    return run_tests_sandbox(directory)
+
 DISPATCH = {
     "write_file": write_file, "read_file": read_file,
     "list_files": list_files, "search_files": search_files,
@@ -230,6 +342,9 @@ DISPATCH = {
     "create_directory": create_directory, "delete_file": delete_file,
     "run_python": run_python, "grep_code": grep_code,
     "extract_references": extract_references, "index_directory": index_directory,
+    "find_definition": find_definition, "find_references": find_references,
+    "check_syntax": check_syntax, "summarize_file": summarize_file,
+    "compare_files": compare_files, "run_tests": run_tests,
 }
 
 TOOLS = [
@@ -292,6 +407,36 @@ TOOLS = [
                    "properties":{"filename":{"type":"string"}}}},
     {"type":"function","name":"index_directory","strict":True,
      "description":"Build a project overview: every file with its line count and size. Use to understand a codebase quickly.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["directory"],
+                   "properties":{"directory":{"type":"string"}}}},
+    {"type":"function","name":"find_definition","strict":True,
+     "description":"Find where a function, class, or variable is DEFINED across the project.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["symbol","directory"],
+                   "properties":{"symbol":{"type":"string"},"directory":{"type":"string"}}}},
+    {"type":"function","name":"find_references","strict":True,
+     "description":"Find every place a symbol is USED across the project (file and line).",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["symbol","directory"],
+                   "properties":{"symbol":{"type":"string"},"directory":{"type":"string"}}}},
+    {"type":"function","name":"check_syntax","strict":True,
+     "description":"Validate a Python file's syntax WITHOUT running it. Returns valid, or the error and line.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["filename"],
+                   "properties":{"filename":{"type":"string"}}}},
+    {"type":"function","name":"summarize_file","strict":True,
+     "description":"Outline a file: for Python, its classes, methods, functions, args, and docstrings.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["filename"],
+                   "properties":{"filename":{"type":"string"}}}},
+    {"type":"function","name":"compare_files","strict":True,
+     "description":"Show a unified diff between two files in the workspace.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["file_a","file_b"],
+                   "properties":{"file_a":{"type":"string"},"file_b":{"type":"string"}}}},
+    {"type":"function","name":"run_tests","strict":True,
+     "description":"Discover and run unittest tests inside the Docker sandbox. Returns pass/fail output.",
      "parameters":{"type":"object","additionalProperties":False,
                    "required":["directory"],
                    "properties":{"directory":{"type":"string"}}}},
@@ -488,7 +633,7 @@ textarea{resize:none;min-height:88px;line-height:1.5}
       </div>
 
       <div class="card">
-        <div class="ctitle">Tools (12 total · sandboxed to workspace/)</div>
+        <div class="ctitle">Tools (18 total · sandboxed to workspace/)</div>
         <div>
           <span class="tchip">write_file</span>
           <span class="tchip">read_file</span>
@@ -502,6 +647,12 @@ textarea{resize:none;min-height:88px;line-height:1.5}
           <span class="tchip">grep_code</span>
           <span class="tchip">extract_references</span>
           <span class="tchip">index_directory</span>
+          <span class="tchip">find_definition</span>
+          <span class="tchip">find_references</span>
+          <span class="tchip">check_syntax</span>
+          <span class="tchip">summarize_file</span>
+          <span class="tchip">compare_files</span>
+          <span class="tchip">run_tests</span>
         </div>
       </div>
 

@@ -340,6 +340,109 @@ def run_python_sandbox(filename: str) -> dict:
     return result_data
 
 
+def run_tests_sandbox(directory: str = ".") -> dict:
+    """
+    Discover and run unittest tests inside the same restricted container
+    used by run_python_sandbox. Uses the standard-library unittest runner
+    (the slim image has no pytest and the container has no network).
+
+    The Docker flags below mirror run_python_sandbox intentionally so both
+    execution paths share identical isolation guarantees.
+    """
+
+    # STEP 1: VALIDATE WORKSPACE AND DIRECTORY
+    try:
+        validate_workspace()
+
+        target = (WORKSPACE_ROOT / directory).resolve()
+
+        if not target.is_relative_to(WORKSPACE_ROOT):
+            raise ValueError("Path escapes the workspace.")
+
+        if not target.is_dir():
+            raise ValueError("Test directory not found.")
+
+        relative_path = target.relative_to(WORKSPACE_ROOT)
+
+    except (ValueError, OSError) as exc:
+        return {"error": str(exc)}
+
+    # STEP 2: CREATE A DISPOSABLE WORKSPACE COPY
+    RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+
+    scratch_root = Path(tempfile.mkdtemp(prefix="run_", dir=RUNS_ROOT))
+    scratch = scratch_root / "project"
+
+    try:
+        shutil.copytree(WORKSPACE_ROOT, scratch)
+    except (OSError, shutil.Error) as exc:
+        shutil.rmtree(scratch_root, ignore_errors=True)
+        return {"error": f"Workspace copy failed: {exc}"}
+
+    # STEP 3: BUILD THE DOCKER COMMAND
+    container_name = "codesage-" + uuid.uuid4().hex[:12]
+    start_dir = "/workspace/" + relative_path.as_posix()
+
+    command = [
+        "docker", "run", "--rm",
+        "--name", container_name,
+        "--pull", "never",
+        "--network", "none",
+        "--memory", "256m",
+        "--cpus", "0.5",
+        "--pids-limit", "64",
+        "--read-only",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--user", "65534:65534",
+        "--mount", f"type=bind,source={scratch},target=/workspace",
+        "--tmpfs", "/tmp:rw,nosuid,noexec,size=32m",
+        "--workdir", "/workspace",
+        DOCKER_IMAGE,
+        "python", "-m", "unittest", "discover", "-v", "-s", start_dir,
+    ]
+
+    # STEP 4: EXECUTE DOCKER
+    result_data = {}
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+        )
+        result_data = {
+            "returncode": result.returncode,
+            "passed": result.returncode == 0,
+            "stdout": result.stdout[:4000],
+            "stderr": result.stderr[:2000],
+        }
+    except subprocess.TimeoutExpired:
+        result_data = {"error": "Execution timed out."}
+    except OSError as exc:
+        result_data = {"error": f"Docker execution failed: {exc}"}
+
+    # STEP 5: CLEANUP
+    finally:
+        removed = remove_container(container_name)
+        if removed:
+            try:
+                shutil.rmtree(scratch_root)
+            except OSError as exc:
+                result_data["cleanup_warning"] = (
+                    f"Could not remove temporary files: {exc}"
+                )
+        else:
+            result_data["cleanup_warning"] = (
+                "Could not confirm container cleanup."
+            )
+            result_data["scratch_directory"] = str(scratch_root)
+
+    return result_data
+
+
 # ============================================================
 # 5. STANDALONE TEST
 # ============================================================
