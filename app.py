@@ -140,12 +140,96 @@ def delete_file(filename: str) -> dict:
 def run_python(filename: str) -> dict:
     return run_python_sandbox(filename)
 
+def grep_code(pattern: str, directory: str = ".") -> dict:
+    import re as _re
+    t, rel = _resolve(directory)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.exists(): return {"error": "Not found."}
+    try:
+        rx = _re.compile(pattern)
+    except _re.error as e:
+        return {"error": f"Invalid regex: {e}"}
+    files = [t] if t.is_file() else sorted(t.rglob("*"))
+    matches = []
+    for f in files:
+        if not f.is_file() or "__pycache__" in f.parts:
+            continue
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if rx.search(line):
+                matches.append({"file": str(f.relative_to(WORKSPACE_ROOT)),
+                                "line": i, "text": line.strip()[:200]})
+                if len(matches) >= 200:
+                    return {"pattern": pattern, "matches": matches, "truncated": True}
+    return {"pattern": pattern, "matches": matches, "match_count": len(matches)}
+
+def extract_references(filename: str) -> dict:
+    import ast as _ast
+    t, rel = _resolve(filename)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.is_file(): return {"error": "Not found."}
+    if t.suffix != ".py": return {"error": "Only Python files are supported."}
+    try:
+        tree = _ast.parse(t.read_text(encoding="utf-8"))
+    except SyntaxError as e:
+        return {"error": f"Syntax error: {e}"}
+    imports, functions, classes, calls = [], [], [], set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Import):
+            imports += [a.name for a in node.names]
+        elif isinstance(node, _ast.ImportFrom):
+            mod = node.module or ""
+            imports += [f"{mod}.{a.name}" for a in node.names]
+        elif isinstance(node, _ast.FunctionDef):
+            functions.append(node.name)
+        elif isinstance(node, _ast.ClassDef):
+            classes.append(node.name)
+        elif isinstance(node, _ast.Call):
+            if isinstance(node.func, _ast.Name):
+                calls.add(node.func.id)
+            elif isinstance(node.func, _ast.Attribute):
+                calls.add(node.func.attr)
+    return {"file": str(rel), "imports": sorted(set(imports)),
+            "functions": functions, "classes": classes,
+            "calls": sorted(calls)[:50]}
+
+def index_directory(directory: str = ".") -> dict:
+    t, rel = _resolve(directory)
+    if t is None: return {"error": "Path escapes workspace."}
+    if not t.is_dir(): return {"error": "Not a directory."}
+    entries = []
+    for p in sorted(t.rglob("*"), key=lambda x: str(x).lower()):
+        if "__pycache__" in p.parts:
+            continue
+        try:
+            rp = str(p.relative_to(WORKSPACE_ROOT))
+        except ValueError:
+            continue
+        if p.is_dir():
+            entries.append({"path": rp, "type": "dir"})
+        else:
+            try:
+                lines = sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
+            except OSError:
+                lines = None
+            entries.append({"path": rp, "type": "file",
+                            "lines": lines, "bytes": p.stat().st_size})
+        if len(entries) >= 300:
+            break
+    return {"directory": str(rel) if rel else ".",
+            "file_count": sum(1 for e in entries if e["type"] == "file"),
+            "entries": entries}
+
 DISPATCH = {
     "write_file": write_file, "read_file": read_file,
     "list_files": list_files, "search_files": search_files,
     "replace_in_file": replace_in_file, "get_file_metadata": get_file_metadata,
     "create_directory": create_directory, "delete_file": delete_file,
-    "run_python": run_python,
+    "run_python": run_python, "grep_code": grep_code,
+    "extract_references": extract_references, "index_directory": index_directory,
 }
 
 TOOLS = [
@@ -196,6 +280,21 @@ TOOLS = [
      "parameters":{"type":"object","additionalProperties":False,
                    "required":["filename"],
                    "properties":{"filename":{"type":"string"}}}},
+    {"type":"function","name":"grep_code","strict":True,
+     "description":"Search for a regex pattern INSIDE file contents (not filenames). Returns matching file, line number, and text.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["pattern","directory"],
+                   "properties":{"pattern":{"type":"string"},"directory":{"type":"string"}}}},
+    {"type":"function","name":"extract_references","strict":True,
+     "description":"Parse a Python file's structure: imports, function names, class names, and function calls.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["filename"],
+                   "properties":{"filename":{"type":"string"}}}},
+    {"type":"function","name":"index_directory","strict":True,
+     "description":"Build a project overview: every file with its line count and size. Use to understand a codebase quickly.",
+     "parameters":{"type":"object","additionalProperties":False,
+                   "required":["directory"],
+                   "properties":{"directory":{"type":"string"}}}},
 ]
 
 # ── Flask app ─────────────────────────────────────────────────────────────
@@ -389,7 +488,7 @@ textarea{resize:none;min-height:88px;line-height:1.5}
       </div>
 
       <div class="card">
-        <div class="ctitle">Tools (9 total · sandboxed to workspace/)</div>
+        <div class="ctitle">Tools (12 total · sandboxed to workspace/)</div>
         <div>
           <span class="tchip">write_file</span>
           <span class="tchip">read_file</span>
@@ -400,6 +499,9 @@ textarea{resize:none;min-height:88px;line-height:1.5}
           <span class="tchip">create_directory</span>
           <span class="tchip">delete_file</span>
           <span class="tchip">run_python</span>
+          <span class="tchip">grep_code</span>
+          <span class="tchip">extract_references</span>
+          <span class="tchip">index_directory</span>
         </div>
       </div>
 
